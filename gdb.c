@@ -14,9 +14,10 @@ int handle_qFileLoadAddress(const char* pkt, char* reply, int replysz);
 int handle_qxfer_libraries(const char* pkt, char* reply, int replysz);
 int handle_qMemoryRegionInfo(const char* pkt, char* reply, int replysz);
 int handle_qGetTIBAddr(const char* pkt, char* reply, int replysz);
-int do_continue_common(char* reply, int replysz);
+int do_continue_common(char* reply, int replysz, DWORD status);
+int parse_signal_packet(const char* pkt, DWORD* sig);
 int parse_thread_id_token(const char* in, const char** end_out, DWORD* tid_out);
-int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_out, DWORD* action_tid_out);
+int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_out, DWORD* action_tid_out, DWORD* sig_out);
 
 int parse_thread_id_token(const char* in, const char** end_out, DWORD* tid_out) {
     const char* p;
@@ -86,13 +87,20 @@ int parse_thread_id_token(const char* in, const char** end_out, DWORD* tid_out) 
     return 0;
 }
 
-int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_out, DWORD* action_tid_out) {
+/*
+   vCont;<action>[:<thread>]... with actions c, s, and C<sig> / S<sig>, which
+   pass the pending exception to the program (any signal but 0).
+*/
+int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_out, DWORD* action_tid_out, DWORD* sig_out) {
     const char* p;
     char default_action = 0;
     char selected_action = 0;
     DWORD selected_tid = 0;
     char any_thread_action = 0;
     DWORD any_thread_tid = 0;
+    DWORD default_sig = 0;
+    DWORD selected_sig = 0;
+    DWORD any_thread_sig = 0;
 
     if (strncmp(pkt, "vCont;", 6) != 0)
         return 0;
@@ -102,6 +110,7 @@ int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_
     while (*p == ';') {
         char act;
         DWORD tid = 0;
+        DWORD sig = 0;
         int has_tid = 0;
         const char* q;
         const char* end;
@@ -111,8 +120,17 @@ int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_
             return 0;
 
         act = *p++;
-        if (act != 'c' && act != 's')
+        if (act != 'c' && act != 's' && act != 'C' && act != 'S')
             return 0;
+
+        if (act == 'C' || act == 'S') {
+            char* sig_end;
+
+            sig = strtoul(p, &sig_end, 16);
+            if (sig_end == p)
+                return 0;
+            p = sig_end;
+        }
 
         q = p;
         if (*q == ':') {
@@ -130,25 +148,31 @@ int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_
             if (any_thread_action == 0) {
                 any_thread_action = act;
                 any_thread_tid = tid;
+                any_thread_sig = sig;
             }
 
             if (tid == fallback_tid) {
                 selected_action = act;
                 selected_tid = tid;
+                selected_sig = sig;
             }
         } else {
             default_action = act;
+            default_sig = sig;
         }
 
         p = q;
     }
 
-    if (selected_action == 0)
+    if (selected_action == 0) {
         selected_action = default_action;
+        selected_sig = default_sig;
+    }
 
     if (selected_action == 0 && any_thread_action != 0) {
         selected_action = any_thread_action;
         selected_tid = any_thread_tid;
+        selected_sig = any_thread_sig;
     }
 
     if (selected_action == 0)
@@ -156,6 +180,7 @@ int parse_vcont_resume_action(const char* pkt, DWORD fallback_tid, char* action_
 
     *action_out = selected_action;
     *action_tid_out = selected_tid;
+    *sig_out = selected_sig;
     return 1;
 }
 
@@ -311,7 +336,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
     }
     // ---------------------------------------------------------------------------------
     if (strcmp(pkt, "vCont?") == 0) {
-        strcpy(reply, "vCont;c;s");
+        strcpy(reply, "vCont;c;C;s;S");
         RETURN_HANDLE_PACKET(1);
     }
     // ---------------------------------------------------------------------------------
@@ -322,13 +347,33 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
     if (pkt[0] == 'c') {
         set_pc_if_present(pkt);
         keep_selected_tid = 1;
-        RETURN_HANDLE_PACKET(do_continue_common(reply, replysz));
+        RETURN_HANDLE_PACKET(do_continue_common(reply, replysz, DBG_CONTINUE));
+    }
+    /*
+       C<sig>[;addr] and S<sig>[;addr]: continue / step, passing the exception
+       the program stopped on to its own handlers (any signal but 0).
+    */
+    if ((pkt[0] == 'C' || pkt[0] == 'S') && hexval((unsigned char)pkt[1]) >= 0) {
+        DWORD sig;
+
+        if (!parse_signal_packet(pkt, &sig)) {
+            strcpy(reply, "E22");
+            RETURN_HANDLE_PACKET(1);
+        }
+
+        keep_selected_tid = 1;
+        if (pkt[0] == 'S') {
+            RETURN_HANDLE_PACKET(step_once_for_frontend(reply, replysz, continue_status(sig != 0)));
+        }
+        RETURN_HANDLE_PACKET(do_continue_common(reply, replysz, continue_status(sig != 0)));
     }
     if (strncmp(pkt, "vCont;", 6) == 0) {
         char action = 0;
         DWORD action_tid = 0;
+        DWORD sig = 0;
+        DWORD status;
 
-        if (!parse_vcont_resume_action(pkt, g_ctx.dbg.current_tid, &action, &action_tid)) {
+        if (!parse_vcont_resume_action(pkt, g_ctx.dbg.current_tid, &action, &action_tid, &sig)) {
             strcpy(reply, "E01");
             RETURN_HANDLE_PACKET(1);
         }
@@ -339,15 +384,16 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
         }
 
         keep_selected_tid = 1;
-        if (action == 's') {
-            RETURN_HANDLE_PACKET(step_once_for_frontend(reply, replysz));
+        status = continue_status((action == 'C' || action == 'S') && sig != 0);
+        if (action == 's' || action == 'S') {
+            RETURN_HANDLE_PACKET(step_once_for_frontend(reply, replysz, status));
         }
 
-        RETURN_HANDLE_PACKET(do_continue_common(reply, replysz));
+        RETURN_HANDLE_PACKET(do_continue_common(reply, replysz, status));
     }
     if (pkt[0] == 's') {
         set_pc_if_present(pkt);
-        RETURN_HANDLE_PACKET(step_once_for_frontend(reply, replysz));
+        RETURN_HANDLE_PACKET(step_once_for_frontend(reply, replysz, DBG_CONTINUE));
     }
     // ---------------------------------------------------------------------------------
     if (strncmp(pkt, "qXfer:features:read:", 20) == 0) {
@@ -510,7 +556,27 @@ done:
     return result;
 }
 
-int do_continue_common(char* reply, int replysz) {
+/*
+   Format:
+       C0b
+       C0b;401041   (and continue at that address)
+*/
+int parse_signal_packet(const char* pkt, DWORD* sig) {
+    char* end;
+
+    *sig = strtoul(pkt + 1, &end, 16);
+
+    if (*end == ';') {
+        if (end[1] == '\0')
+            return 0;
+        set_pc(strtoul(end + 1, NULL, 16));
+        return 1;
+    }
+
+    return *end == '\0';
+}
+
+int do_continue_common(char* reply, int replysz, DWORD status) {
     int r;
 
     if (g_ctx.dbg.process_exited) {
@@ -518,7 +584,7 @@ int do_continue_common(char* reply, int replysz) {
         return 1;
     }
 
-    r = step_over_breakpoint_for_continue();
+    r = step_over_breakpoint_for_continue(status);
 
     if (r == 0) {
         strcpy(reply, "E01");

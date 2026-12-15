@@ -22,6 +22,8 @@ void patch_breakpoints_out_of_memory_read(DWORD addr, BYTE* buf, DWORD len);
 DWORD get_first_section_rva_from_file(const char* path);
 void populate_module_sections_from_pe(struct modules* m);
 static void invalidate_thread_caches(void);
+void set_pc(DWORD addr);
+DWORD continue_status(int pass);
 
 void cleanup_debuggee(int terminate) {
     int i;
@@ -241,13 +243,14 @@ int wait_for_interesting_stop() {
 }
 
 void set_pc_if_present(const char* pkt) {
-    CONTEXT c;
-    DWORD addr;
-
     if (pkt[1] == 0)
         return;
 
-    addr = strtoul(pkt + 1, NULL, 16);
+    set_pc(strtoul(pkt + 1, NULL, 16));
+}
+
+void set_pc(DWORD addr) {
+    CONTEXT c;
 
     if (get_context_for_current(&c)) {
         c.Eip = addr;
@@ -1000,12 +1003,20 @@ void clear_single_step_flag(void) {
     }
 }
 
-int step_over_breakpoint_for_continue(void) {
+DWORD continue_status(int pass) {
+    if (pass && g_ctx.dbg.have_pending_event && g_ctx.dbg.last_event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT &&
+        !g_ctx.dbg.last_stop_was_breakpoint)
+        return DBG_EXCEPTION_NOT_HANDLED;
+
+    return DBG_CONTINUE;
+}
+
+int step_over_breakpoint_for_continue(DWORD status) {
     int idx;
 
     idx = find_bp_at_current_eip();
     if (idx < 0) {
-        if (!continue_pending_event(DBG_CONTINUE))
+        if (!continue_pending_event(status))
             return 0;
 
         return 1;
@@ -1048,7 +1059,7 @@ int step_over_breakpoint_for_continue(void) {
     return 1;
 }
 
-int step_once_for_frontend(char* reply, int replysz) {
+int step_once_for_frontend(char* reply, int replysz, DWORD status) {
     int idx;
 
     if (g_ctx.dbg.process_exited) {
@@ -1067,7 +1078,7 @@ int step_once_for_frontend(char* reply, int replysz) {
 
     set_single_step_flag();
 
-    if (!continue_pending_event(DBG_CONTINUE)) {
+    if (!continue_pending_event(idx >= 0 ? DBG_CONTINUE : status)) {
         strcpy(reply, "E01");
         return 1;
     }
