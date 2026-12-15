@@ -67,6 +67,7 @@ struct rsp_context {
     int no_ack;
     int thread_suffix_supported;
     int list_threads_in_stop_reply;
+    int extensions;
 };
 
 struct dbg_context {

@@ -205,13 +205,23 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
                       "qXfer:features:read+;"
                       "qXfer:exec-file:read+;"
                       "qXfer:libraries:read+;"
-                      "swbreak+");
+                      "swbreak+;"
+                      "QGdbServer9x.Extensions+");
         RETURN_HANDLE_PACKET(PACKET_HANDLED);
     }
     // ---------------------------------------------------------------------------------
     if (strcmp(pkt, "QThreadSuffixSupported") == 0) {
         g_ctx.rsp.thread_suffix_supported = 1;
         strcpy(reply, "OK");
+        RETURN_HANDLE_PACKET(1);
+    }
+    if (strncmp(pkt, "QGdbServer9x.Extensions:", 24) == 0) {
+        if (strcmp(pkt + 24, "1") == 0 || strcmp(pkt + 24, "0") == 0) {
+            g_ctx.rsp.extensions = pkt[24] == '1';
+            strcpy(reply, "OK");
+        } else {
+            strcpy(reply, "E22");
+        }
         RETURN_HANDLE_PACKET(1);
     }
     if (strcmp(pkt, "QListThreadsInStopReply") == 0) {
