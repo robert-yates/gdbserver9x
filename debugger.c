@@ -24,6 +24,12 @@ void patch_breakpoints_out_of_memory_read(DWORD addr, BYTE* buf, DWORD len);
 DWORD get_first_section_rva_from_file(const char* path);
 void populate_module_sections_from_pe(struct modules* m);
 static void invalidate_thread_caches(void);
+static int hw_in_use(void);
+static int apply_hw_to_thread(HANDLE h, int skip);
+static int hw_slot_hit(HANDLE h);
+HANDLE find_thread(DWORD tid);
+void set_single_step_flag(void);
+void clear_single_step_flag(void);
 void set_pc(DWORD addr);
 DWORD continue_status(int pass);
 
@@ -150,6 +156,7 @@ static void suspend_all_for_interrupt(void) {
         SuspendThread(g_ctx.dbg.threads[i].hThread);
 
     g_ctx.dbg.suspended = 1;
+    g_ctx.dbg.last_hw_hit = 0;
     g_ctx.dbg.last_signal = 2; /* SIGINT */
     g_ctx.dbg.last_stop_was_breakpoint = 0;
     g_ctx.dbg.last_stop_was_single_step = 0;
@@ -215,6 +222,8 @@ static int wait_for_stop(int interruptible) {
             case CREATE_THREAD_DEBUG_EVENT: {
                 printf("[debugger]: CREATE_THREAD_DEBUG_EVENT pid=%lu tid=%lu\n", ev.dwProcessId, ev.dwThreadId);
                 add_thread(ev.dwThreadId, ev.u.CreateThread.hThread);
+                if (hw_in_use())
+                    apply_hw_to_thread(ev.u.CreateThread.hThread, -1); /* the debug registers in every thread */
                 cont = DBG_CONTINUE;
                 break;
             }
@@ -263,6 +272,19 @@ static int wait_for_stop(int interruptible) {
                        ev.u.Exception.ExceptionRecord.ExceptionCode);
                 g_ctx.dbg.last_stop_was_breakpoint = 0;
                 g_ctx.dbg.last_stop_was_single_step = (ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP);
+                g_ctx.dbg.last_hw_hit = 0;
+
+                /* A debug register's hit comes as a single step: DR6 says which. */
+                if (ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP && hw_in_use()) {
+                    int hit = hw_slot_hit(find_thread(ev.dwThreadId));
+                    if (hit) {
+                        printf("[debugger]: hardware breakpoint %d hit\n", hit - 1);
+                        g_ctx.dbg.last_hw_hit = hit;
+                        g_ctx.dbg.last_stop_was_single_step = 0;
+                        g_ctx.dbg.last_signal = 5; /* SIGTRAP */
+                        return 1;
+                    }
+                }
 
                 if (ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) {
                     printf("[debugger]: Hit breakpoint at EIP=0x%08lx\n", ev.u.Exception.ExceptionRecord.ExceptionAddress);
@@ -773,6 +795,162 @@ int remove_sw_breakpoint(DWORD addr) {
     return 1;
 }
 
+/* ---- Hardware breakpoints and watchpoints (Z1, Z2, Z4) ----------------- */
+
+static int hw_in_use(void) {
+    int i;
+
+    for (i = 0; i < HW_SLOTS; ++i)
+        if (g_ctx.dbg.hw[i].used)
+            return 1;
+    return 0;
+}
+
+/* DR7 for the slots in use, but `skip` (-1: none). */
+static DWORD dr7_for(int skip) {
+    DWORD dr7 = 0;
+    DWORD len_bits;
+    int i;
+
+    for (i = 0; i < HW_SLOTS; ++i) {
+        if (!g_ctx.dbg.hw[i].used || i == skip)
+            continue;
+        len_bits = g_ctx.dbg.hw[i].len == 4 ? 3 : g_ctx.dbg.hw[i].len == 2 ? 1 : 0;
+        dr7 |= (DWORD)1 << (i * 2);                                 /* L0-L3: enabled in this thread */
+        dr7 |= ((DWORD)g_ctx.dbg.hw[i].type & 3) << (16 + i * 4);  /* R/W0-R/W3 */
+        if (g_ctx.dbg.hw[i].type != 0)
+            dr7 |= len_bits << (18 + i * 4); /* LEN0-LEN3: 0 for execute */
+    }
+    if (dr7)
+        dr7 |= 0x100; /* LE */
+    return dr7;
+}
+
+/* The slots into one thread's debug registers, but `skip` (-1: none). */
+static int apply_hw_to_thread(HANDLE h, int skip) {
+    CONTEXT c;
+
+    if (!h)
+        return 0;
+
+    memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (!GetThreadContext(h, &c))
+        return 0;
+
+    c.Dr0 = g_ctx.dbg.hw[0].used ? g_ctx.dbg.hw[0].addr : 0;
+    c.Dr1 = g_ctx.dbg.hw[1].used ? g_ctx.dbg.hw[1].addr : 0;
+    c.Dr2 = g_ctx.dbg.hw[2].used ? g_ctx.dbg.hw[2].addr : 0;
+    c.Dr3 = g_ctx.dbg.hw[3].used ? g_ctx.dbg.hw[3].addr : 0;
+    c.Dr7 = dr7_for(skip);
+    return SetThreadContext(h, &c) != 0;
+}
+
+static int apply_hw_to_all(void) {
+    int i;
+    int ok = 1;
+
+    for (i = 0; i < g_ctx.dbg.thread_count; ++i)
+        if (!apply_hw_to_thread(g_ctx.dbg.threads[i].hThread, -1))
+            ok = 0;
+    return ok;
+}
+
+/* Which slot DR6 says stopped the thread (slot + 1; 0 none); DR6 is cleared. */
+static int hw_slot_hit(HANDLE h) {
+    CONTEXT c;
+    int i;
+    int hit = 0;
+
+    if (!h)
+        return 0;
+
+    memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (!GetThreadContext(h, &c))
+        return 0;
+
+    for (i = 0; i < HW_SLOTS && !hit; ++i)
+        if ((c.Dr6 & ((DWORD)1 << i)) && g_ctx.dbg.hw[i].used)
+            hit = i + 1;
+
+    c.Dr6 = 0;
+    SetThreadContext(h, &c);
+    return hit;
+}
+
+int insert_hw_breakpoint(int type, DWORD addr, int len) {
+    int i;
+    int free_slot = -1;
+
+    for (i = 0; i < HW_SLOTS; ++i) {
+        if (g_ctx.dbg.hw[i].used && g_ctx.dbg.hw[i].type == type && g_ctx.dbg.hw[i].addr == addr && g_ctx.dbg.hw[i].len == len)
+            return 1;
+        if (!g_ctx.dbg.hw[i].used && free_slot < 0)
+            free_slot = i;
+    }
+    if (free_slot < 0)
+        return 0; /* all four in use */
+
+    g_ctx.dbg.hw[free_slot].used = 1;
+    g_ctx.dbg.hw[free_slot].type = type;
+    g_ctx.dbg.hw[free_slot].addr = addr;
+    g_ctx.dbg.hw[free_slot].len = len;
+
+    if (!apply_hw_to_all()) {
+        g_ctx.dbg.hw[free_slot].used = 0;
+        apply_hw_to_all();
+        return 0;
+    }
+    return 1;
+}
+
+int remove_hw_breakpoint(int type, DWORD addr, int len) {
+    int i;
+
+    for (i = 0; i < HW_SLOTS; ++i) {
+        if (g_ctx.dbg.hw[i].used && g_ctx.dbg.hw[i].type == type && g_ctx.dbg.hw[i].addr == addr && g_ctx.dbg.hw[i].len == len) {
+            g_ctx.dbg.hw[i].used = 0;
+            apply_hw_to_all();
+        }
+    }
+    return 1;
+}
+
+/*
+   Continuing from an execute hit: it would hit again at once. The slot is
+   left out of this thread's DR7 for one single step, then put back: it
+   works on every Windows (the resume flag may not survive SetThreadContext
+   on 9x). Returns 0 on failure, 1 with the step's event pending (to be
+   continued as usual), 2 if something else stopped the program meanwhile.
+*/
+int step_off_hw_breakpoint(void) {
+    int slot = g_ctx.dbg.last_hw_hit - 1;
+    HANDLE h = find_thread(g_ctx.dbg.current_tid);
+    DWORD tid = g_ctx.dbg.current_tid;
+
+    if (slot < 0 || !g_ctx.dbg.hw[slot].used || g_ctx.dbg.hw[slot].type != 0 || !h)
+        return 1;
+
+    apply_hw_to_thread(h, slot);
+    set_single_step_flag();
+
+    if (!continue_pending_event(DBG_CONTINUE))
+        return 0;
+    if (!wait_for_interesting_stop())
+        return 0;
+
+    clear_single_step_flag();
+    apply_hw_to_thread(h, -1);
+
+    if (g_ctx.dbg.last_event.dwDebugEventCode != EXCEPTION_DEBUG_EVENT ||
+        g_ctx.dbg.last_event.u.Exception.ExceptionRecord.ExceptionCode != EXCEPTION_SINGLE_STEP ||
+        g_ctx.dbg.last_event.dwThreadId != tid || g_ctx.dbg.last_hw_hit)
+        return 2;
+
+    return 1;
+}
+
 void read_memory_packet(const char* pkt, char* out, int outsz) {
     DWORD addr;
     DWORD len;
@@ -1111,6 +1289,11 @@ int step_over_breakpoint_for_continue(DWORD status) {
 
 int step_once_for_frontend(char* reply, int replysz, DWORD status) {
     int idx;
+    HANDLE stepping = find_thread(g_ctx.dbg.current_tid);
+    int hw_slot = -1;
+
+    if (g_ctx.dbg.last_hw_hit && g_ctx.dbg.hw[g_ctx.dbg.last_hw_hit - 1].type == 0)
+        hw_slot = g_ctx.dbg.last_hw_hit - 1;
 
     if (g_ctx.dbg.process_exited) {
         make_stop_reply(reply, replysz);
@@ -1126,6 +1309,9 @@ int step_once_for_frontend(char* reply, int replysz, DWORD status) {
         }
     }
 
+    if (hw_slot >= 0)
+        apply_hw_to_thread(find_thread(g_ctx.dbg.current_tid), hw_slot); /* off the execute hit it stands on */
+
     set_single_step_flag();
     leave_suspended(); /* stopped by an interrupt: the threads go again, the trap flag set first */
 
@@ -1140,6 +1326,9 @@ int step_once_for_frontend(char* reply, int replysz, DWORD status) {
     }
 
     clear_single_step_flag();
+
+    if (hw_slot >= 0)
+        apply_hw_to_thread(stepping, -1);
 
     if (idx >= 0)
         reinsert_bp(idx);

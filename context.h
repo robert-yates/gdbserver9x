@@ -37,6 +37,14 @@ struct breakpoints {
     int inserted;
 };
 
+#define HW_SLOTS 4
+struct hw_slot {
+    int used;
+    DWORD addr;
+    int type;
+    int len;
+};
+
 #define MAX_MODULES 128
 #define MAX_MODULE_PATH 260
 #define MAX_MODULE_SECTIONS 32
@@ -89,6 +97,8 @@ struct dbg_context {
     int last_stop_was_breakpoint;
     int last_stop_was_single_step;
     int suspended; /* stopped by an interrupt: every thread suspended, no debug event pending */
+    struct hw_slot hw[HW_SLOTS];
+    int last_hw_hit; /* the slot + 1 that stopped the last stop; 0 for none */
 
     /*
        cached_ctx_tid == 0 means the slot is empty. While the debuggee is

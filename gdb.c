@@ -8,6 +8,7 @@
 void handle_qxfer_features(const char* pkt, char* reply, int replysz);
 void make_stop_reply(char* out, int outsz);
 int parse_z0_packet(const char* pkt, DWORD* addr, DWORD* kind);
+int parse_z_packet(const char* pkt, DWORD* addr, DWORD* kind);
 int handle_vfile_packet(const char* pkt, char* reply, int replysz);
 int parse_B_packet(const char* pkt, DWORD* addr, char* mode);
 int handle_qFileLoadAddress(const char* pkt, char* reply, int replysz);
@@ -233,6 +234,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
                       "qXfer:libraries:read+;"
                       "qXfer:gdbserver9x-regions:read+;" /* the memory map in one transfer */
                       "swbreak+;"
+                      "hwbreak+;" /* Z1, Z2, Z4: DR0-DR3 */
                       "QGdbServer9x.Extensions+");
         RETURN_HANDLE_PACKET(PACKET_HANDLED);
     }
@@ -427,6 +429,40 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
         RETURN_HANDLE_PACKET(handle_qFileLoadAddress(pkt, reply, replysz));
     }
     // ---------------------------------------------------------------------------------
+    /*
+       Z1 / z1: a hardware execute breakpoint; Z2 / z2: a write watchpoint;
+       Z4 / z4: a read or write watchpoint. Length 1, 2 or 4, aligned to it.
+       Z3 (read only) is not something x86 can do: the empty reply, the
+       protocol's "not supported".
+    */
+    if ((pkt[0] == 'Z' || pkt[0] == 'z') && pkt[1] >= '1' && pkt[1] <= '4' && pkt[2] == ',') {
+        DWORD addr, kind;
+        int type, len, ok;
+
+        if (!parse_z_packet(pkt, &addr, &kind)) {
+            strcpy(reply, "E22");
+            RETURN_HANDLE_PACKET(1);
+        }
+        if (pkt[1] == '3') {
+            reply[0] = '\0';
+            RETURN_HANDLE_PACKET(1);
+        }
+
+        type = pkt[1] == '1' ? 0 : pkt[1] == '2' ? 1 : 3;
+        len = type == 0 ? 1 : (int)kind;
+        if ((len != 1 && len != 2 && len != 4) || (addr % (DWORD)len) != 0) {
+            strcpy(reply, "E22");
+            RETURN_HANDLE_PACKET(1);
+        }
+
+        if (pkt[0] == 'Z')
+            ok = insert_hw_breakpoint(type, addr, len);
+        else
+            ok = remove_hw_breakpoint(type, addr, len);
+
+        strcpy(reply, ok ? "OK" : "E14"); /* E14: no free debug register, or the thread refused them */
+        RETURN_HANDLE_PACKET(1);
+    }
     if ((pkt[0] == 'Z' || pkt[0] == 'z') && pkt[1] == '0' && pkt[2] == ',') {
         DWORD addr, kind;
         int ok;
@@ -597,6 +633,19 @@ int do_continue_common(char* reply, int replysz, DWORD status) {
         */
         leave_suspended();
     } else {
+        /* From an execute hit: off it first, or it hits again at once. */
+        r = step_off_hw_breakpoint();
+
+        if (r == 0) {
+            strcpy(reply, "E01");
+            return 1;
+        }
+
+        if (r == 2) {
+            make_stop_reply(reply, replysz);
+            return 1;
+        }
+
         r = step_over_breakpoint_for_continue(status);
 
         if (r == 0) {
@@ -722,6 +771,18 @@ int handle_qFileLoadAddress(const char* pkt, char* reply, int replysz) {
     return 1;
 }
 
+/* Z<n>,addr,kind for any n. */
+int parse_z_packet(const char* pkt, DWORD* addr, DWORD* kind) {
+    char* end;
+
+    *addr = strtoul(pkt + 3, &end, 16);
+    if (*end != ',')
+        return 0;
+
+    *kind = strtoul(end + 1, NULL, 16);
+    return 1;
+}
+
 int parse_z0_packet(const char* pkt, DWORD* addr, DWORD* kind) {
     char* end;
 
@@ -762,7 +823,15 @@ void make_stop_reply(char* out, int outsz) {
 
     p += sprintf(p, "T%02lxthread:%lx;", g_ctx.dbg.last_signal & 0xff, g_ctx.dbg.current_tid);
 
-    if (g_ctx.dbg.last_stop_was_breakpoint) {
+    if (g_ctx.dbg.last_hw_hit) {
+        /* The protocol's own reasons for a debug register's hit. */
+        struct hw_slot* s = &g_ctx.dbg.hw[g_ctx.dbg.last_hw_hit - 1];
+
+        if (s->type == 0)
+            p += sprintf(p, "hwbreak:;");
+        else
+            p += sprintf(p, "%s:%lx;", s->type == 1 ? "watch" : "awatch", s->addr);
+    } else if (g_ctx.dbg.last_stop_was_breakpoint) {
         p += sprintf(p, "swbreak:;");
     } else if (g_ctx.dbg.last_stop_was_single_step) {
         // p += sprintf(p, "reason:trace;");
@@ -777,7 +846,8 @@ void make_stop_reply(char* out, int outsz) {
        ("second-chance" for the second). Not for our breakpoints (swbreak)
        nor for single steps, which LLDB expects as traces.
     */
-    if (!g_ctx.dbg.suspended && !g_ctx.dbg.last_stop_was_breakpoint && !g_ctx.dbg.last_stop_was_single_step &&
+    if (!g_ctx.dbg.suspended && !g_ctx.dbg.last_hw_hit && !g_ctx.dbg.last_stop_was_breakpoint &&
+        !g_ctx.dbg.last_stop_was_single_step &&
         g_ctx.dbg.last_event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
         EXCEPTION_DEBUG_INFO* x = &g_ctx.dbg.last_event.u.Exception;
         char text[96];
