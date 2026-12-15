@@ -1093,8 +1093,11 @@ int handle_vfile_packet(const char* pkt, char* reply, int replysz) {
         unsigned long fd = strtoul(pkt + 12, NULL, 16);
         int slot = (int)fd - VFILE_FD_BASE;
         DWORD fsize;
+        DWORD mtime;
+        FILETIME written;
         unsigned char st[64];
         char* out;
+        int i;
 
         if (slot < 0 || slot >= MAX_VFILES || !g_ctx.mod.vfiles[slot].in_use) {
             strcpy(reply, "F-1,9");
@@ -1107,6 +1110,15 @@ int handle_vfile_packet(const char* pkt, char* reply, int replysz) {
             return 1;
         }
 
+        /* The modification time, as seconds since 1970. */
+        mtime = 0;
+        if (GetFileTime(g_ctx.mod.vfiles[slot].handle, NULL, NULL, &written)) {
+            unsigned __int64 t = ((unsigned __int64)written.dwHighDateTime << 32) | written.dwLowDateTime;
+            if (t > 116444736000000000)
+                mtime = (DWORD)((t - 116444736000000000) / 10000000);
+        }
+
+        /* GDB's struct stat, big-endian: st_mode 8, st_nlink 12, st_size 28 (8 bytes), st_mtime 56. */
         memset(st, 0, sizeof(st));
         st[10] = 0x81;
         st[11] = 0xA4;
@@ -1115,10 +1127,17 @@ int handle_vfile_packet(const char* pkt, char* reply, int replysz) {
         st[33] = (unsigned char)(fsize >> 16);
         st[34] = (unsigned char)(fsize >> 8);
         st[35] = (unsigned char)(fsize);
+        for (i = 0; i < 3; ++i) { /* st_atime, st_mtime, st_ctime */
+            st[52 + 4 * i] = (unsigned char)(mtime >> 24);
+            st[53 + 4 * i] = (unsigned char)(mtime >> 16);
+            st[54 + 4 * i] = (unsigned char)(mtime >> 8);
+            st[55 + 4 * i] = (unsigned char)(mtime);
+        }
 
         out = reply;
         out += sprintf(out, "F%x;", (unsigned)sizeof(st));
-        append_escaped_binary(out, reply + replysz - 1, st, (int)sizeof(st));
+        out = append_escaped_binary(out, reply + replysz - 1, st, (int)sizeof(st));
+        g_ctx.rsp.reply_len = (int)(out - reply);
         return 1;
     }
 
@@ -1164,13 +1183,14 @@ int handle_vfile_packet(const char* pkt, char* reply, int replysz) {
             if ((unsigned long)n > count)
                 n = (int)count;
 
-            if (n > 1024)
-                n = 1024;
+            if (n > VFILE_PREAD_MAX)
+                n = VFILE_PREAD_MAX;
 
             out = reply;
             out += sprintf(out, "F%x;", n);
 
-            append_escaped_binary(out, reply + replysz - 1, (const unsigned char*)(g_ctx.mod.maps_buf + offset), n);
+            out = append_escaped_binary(out, reply + replysz - 1, (const unsigned char*)(g_ctx.mod.maps_buf + offset), n);
+            g_ctx.rsp.reply_len = (int)(out - reply);
 
             return 1;
         }
@@ -1181,7 +1201,7 @@ int handle_vfile_packet(const char* pkt, char* reply, int replysz) {
             HANDLE h;
             DWORD pos;
             DWORD got = 0;
-            unsigned char buf[1024];
+            unsigned char buf[VFILE_PREAD_MAX];
 
             if (slot < 0 || slot >= MAX_VFILES || !g_ctx.mod.vfiles[slot].in_use) {
                 strcpy(reply, "F-1,9"); /* EBADF */
@@ -1208,7 +1228,8 @@ int handle_vfile_packet(const char* pkt, char* reply, int replysz) {
 
             out = reply;
             out += sprintf(out, "F%lx;", (unsigned long)got);
-            append_escaped_binary(out, reply + replysz - 1, buf, (int)got);
+            out = append_escaped_binary(out, reply + replysz - 1, buf, (int)got);
+            g_ctx.rsp.reply_len = (int)(out - reply); /* by length: the data may hold zero bytes */
             return 1;
         }
     }

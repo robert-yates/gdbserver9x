@@ -52,6 +52,7 @@ struct modules {
 
 #define MAX_VFILES 16
 #define VFILE_FD_BASE 100
+#define VFILE_PREAD_MAX 3840
 struct vfile_slot {
     int in_use;
     HANDLE handle;
@@ -66,6 +67,7 @@ struct rsp_context {
     char pkt[MAX_PACKET];
     char reply[MAX_PACKET];
     int no_ack;
+    int reply_len;
     int thread_suffix_supported;
     int list_threads_in_stop_reply;
     int extensions;

@@ -6,6 +6,7 @@ int start_server(const char* host, unsigned short port);
 void stop_server(void);
 int recv_packet(char* out, int outsz);
 int send_packet(const char* payload);
+int send_packet_len(const char* payload, int len);
 int handle_packet(const char* pkt, char* reply, int replysz);
 
 int launch_debuggee(const char* cmdline);

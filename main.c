@@ -104,6 +104,7 @@ int core(int argc, char** argv) {
             continue;
         }
 
+        g_ctx.rsp.reply_len = -1;
         if (handle_packet(g_ctx.rsp.pkt, g_ctx.rsp.reply, sizeof(g_ctx.rsp.reply)) == PACKET_NOT_HANDLED) {
             fprintf(stderr, "Couldnt handle packet: strict aborting: %s\n", g_ctx.rsp.pkt);
             break;
@@ -114,6 +115,10 @@ int core(int argc, char** argv) {
         if (g_ctx.rsp.pkt[0] == 'k')
             break;
 
+        /* By length: a binary reply (vFile) may hold zero bytes, where strlen would cut it. */
+        if (g_ctx.rsp.reply_len >= 0)
+            send_packet_len(g_ctx.rsp.reply, g_ctx.rsp.reply_len);
+        else
         send_packet(g_ctx.rsp.reply);
     }
 
