@@ -359,7 +359,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
     }
     if (strcmp(pkt, "g") == 0) {
         read_all_registers(reply, replysz);
-        return PACKET_HANDLED;
+        RETURN_HANDLE_PACKET(PACKET_HANDLED);
     }
     // ---------------------------------------------------------------------------------
     if (strncmp(pkt, "qFileLoadAddress:", 17) == 0) {
@@ -480,12 +480,12 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
     }
     // ---------------------------------------------------------------------------------
     if (strncmp(pkt, "vFile:", 6) == 0) {
-        return handle_vfile_packet(pkt, reply, replysz);
+        RETURN_HANDLE_PACKET(handle_vfile_packet(pkt, reply, replysz));
     }
     // ---------------------------------------------------------------------------------
     // This lets IDA read the module name
     if (strncmp(pkt, "qXfer:exec-file:read:", 21) == 0) {
-        return handle_qxfer_exec_file(pkt, reply, replysz);
+        RETURN_HANDLE_PACKET(handle_qxfer_exec_file(pkt, reply, replysz));
     }
     // ---------------------------------------------------------------------------------
     // ---------------------------------------------------------------------------------
