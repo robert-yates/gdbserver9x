@@ -12,6 +12,7 @@ int handle_vfile_packet(const char* pkt, char* reply, int replysz);
 int parse_B_packet(const char* pkt, DWORD* addr, char* mode);
 int handle_qFileLoadAddress(const char* pkt, char* reply, int replysz);
 int handle_qxfer_libraries(const char* pkt, char* reply, int replysz);
+int handle_qxfer_regions(const char* pkt, char* reply, int replysz);
 int handle_qMemoryRegionInfo(const char* pkt, char* reply, int replysz);
 int handle_qGetTIBAddr(const char* pkt, char* reply, int replysz);
 int do_continue_common(char* reply, int replysz, DWORD status);
@@ -230,6 +231,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
                       "qXfer:features:read+;"
                       "qXfer:exec-file:read+;"
                       "qXfer:libraries:read+;"
+                      "qXfer:gdbserver9x-regions:read+;" /* the memory map in one transfer */
                       "swbreak+;"
                       "QGdbServer9x.Extensions+");
         RETURN_HANDLE_PACKET(PACKET_HANDLED);
@@ -403,6 +405,9 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
     // ---------------------------------------------------------------------------------
     if (strncmp(pkt, "qXfer:libraries:read:", 21) == 0) {
         RETURN_HANDLE_PACKET(handle_qxfer_libraries(pkt, reply, replysz));
+    }
+    if (strncmp(pkt, "qXfer:gdbserver9x-regions:read:", 31) == 0) {
+        RETURN_HANDLE_PACKET(handle_qxfer_regions(pkt, reply, replysz));
     }
     // ---------------------------------------------------------------------------------
     if (pkt[0] == 'p') {
@@ -894,6 +899,50 @@ void handle_qxfer_features(const char* pkt, char* reply, int replysz) {
 
     memcpy(reply + 1, g_target_xml + offset, n);
     reply[1 + n] = 0;
+}
+
+/*
+   qXfer:gdbserver9x-regions:read::offset,length - the memory map (build_regions).
+*/
+int handle_qxfer_regions(const char* pkt, char* reply, int replysz) {
+    const char* p;
+    unsigned long offset;
+    unsigned long length;
+    unsigned long len;
+    unsigned long n;
+
+    p = strchr(pkt + 31, ':'); /* skip the (empty) annex */
+    if (!p || !strchr(p, ',')) {
+        strcpy(reply, "E22");
+        return 1;
+    }
+
+    offset = strtoul(p + 1, NULL, 16);
+    length = strtoul(strchr(p, ',') + 1, NULL, 16);
+
+    /* Rebuild at the start of a transfer; serve chunks after. */
+    if (offset == 0)
+        build_regions();
+
+    len = (unsigned long)g_ctx.mod.regions_len;
+
+    if (offset >= len) {
+        strcpy(reply, "l");
+        return 1;
+    }
+
+    n = len - offset;
+
+    if (n > length)
+        n = length;
+
+    if (n > (unsigned long)(replysz - 2))
+        n = replysz - 2;
+
+    reply[0] = ((offset + n) >= len) ? 'l' : 'm';
+    memcpy(reply + 1, g_ctx.mod.regions + offset, n);
+    reply[1 + n] = 0;
+    return 1;
 }
 
 int handle_qxfer_libraries(const char* pkt, char* reply, int replysz) {

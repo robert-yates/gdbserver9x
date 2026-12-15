@@ -36,6 +36,7 @@ int refresh_modules_from_peb(void);
 int refresh_modules(void);
 void make_posix_win_path(const char* win_path, char* out, int outsz);
 void build_libraries_xml(void);
+void build_regions(void);
 const char* find_module_path_for_addr(DWORD addr);
 int set_context_for_current(CONTEXT* ctx);
 int strip_thread_suffix(char* pkt, DWORD* tid_out);

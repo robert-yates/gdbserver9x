@@ -58,6 +58,7 @@ struct vfile_slot {
 };
 
 #define LIBRARIES_XML_SIZE 16384
+#define REGIONS_SIZE 131072
 
 struct rsp_context {
     SOCKET client;
@@ -114,6 +115,8 @@ struct module_context {
     char exec_file[MAX_MODULE_PATH];
     char libraries_xml[LIBRARIES_XML_SIZE];
     int libraries_xml_len;
+    char regions[REGIONS_SIZE]; /* qXfer:gdbserver9x-regions:read, built at offset 0 */
+    int regions_len;
     DWORD main_module_base;
     int modules_changed;
 };

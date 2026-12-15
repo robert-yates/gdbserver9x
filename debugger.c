@@ -1517,6 +1517,65 @@ void build_libraries_xml(void) {
     g_ctx.mod.libraries_xml_len = (int)(p - g_ctx.mod.libraries_xml);
 }
 
+void build_regions(void) {
+    char* p = g_ctx.mod.regions;
+    char* end = g_ctx.mod.regions + sizeof(g_ctx.mod.regions);
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD addr = 0;
+    DWORD next;
+    int refused = 0;
+    char perms[4];
+    int i;
+
+    refresh_modules();
+
+    while (p < end - 1024) {
+        if (VirtualQueryEx(g_ctx.dbg.process_handle, (LPCVOID)addr, &mbi, sizeof(mbi)) == 0) {
+            if (++refused >= 16)
+                break;
+            next = (addr + 0x10000) & ~(DWORD)0xFFFF;
+            if (next <= addr)
+                break;
+            addr = next;
+            continue;
+        }
+        refused = 0;
+
+        if (mbi.State != MEM_FREE) {
+            const char* state = mbi.State == MEM_COMMIT ? "commit" : "reserve";
+            const char* type = mbi.Type == MEM_IMAGE     ? "image"
+                               : mbi.Type == MEM_MAPPED  ? "mapped"
+                               : mbi.Type == MEM_PRIVATE ? "private"
+                                                         : "unknown";
+            DWORD base = (DWORD)mbi.BaseAddress;
+            DWORD protect = mbi.State == MEM_COMMIT ? mbi.Protect : 0;
+
+            protect_to_permissions(protect, perms);
+            p += sprintf(p, "start:%lx;size:%lx;allocation:%lx;state:%s;type:%s;permissions:%s;protect:%lx;", base,
+                         (DWORD)mbi.RegionSize, (DWORD)mbi.AllocationBase, state, type, perms, protect);
+
+            for (i = 0; i < g_ctx.mod.mod_count; ++i) {
+                if (base >= g_ctx.mod.mods[i].base && base < g_ctx.mod.mods[i].base + g_ctx.mod.mods[i].size &&
+                    g_ctx.mod.mods[i].path[0]) {
+                    p += sprintf(p, "name:");
+                    p = append_hex_string(p, g_ctx.mod.mods[i].path);
+                    *p++ = ';';
+                    break;
+                }
+            }
+            *p++ = '\n';
+        }
+
+        next = (DWORD)mbi.BaseAddress + (DWORD)mbi.RegionSize;
+        if (next <= addr)
+            break; /* the top of the address space */
+        addr = next;
+    }
+
+    *p = '\0';
+    g_ctx.mod.regions_len = (int)(p - g_ctx.mod.regions);
+}
+
 const char* find_module_path_for_addr(DWORD addr) {
     int i;
 
