@@ -754,6 +754,28 @@ void make_stop_reply(char* out, int outsz) {
         // p += sprintf(p, "reason:trace;");
     }
 
+    /*
+       What Windows reported, which a signal number cannot say, in LLDB's
+       convention (GDB ignores keys it does not know):
+           reason:exception;description:<hex of the text>;
+       with the text
+           exception 0xc0000005 first-chance at 0x00401101
+       ("second-chance" for the second). Not for our breakpoints (swbreak)
+       nor for single steps, which LLDB expects as traces.
+    */
+    if (!g_ctx.dbg.last_stop_was_breakpoint && !g_ctx.dbg.last_stop_was_single_step &&
+        g_ctx.dbg.last_event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+        EXCEPTION_DEBUG_INFO* x = &g_ctx.dbg.last_event.u.Exception;
+        char text[96];
+
+        sprintf(text, "exception 0x%08lx %s-chance at 0x%08lx", x->ExceptionRecord.ExceptionCode,
+                x->dwFirstChance ? "first" : "second", (DWORD)x->ExceptionRecord.ExceptionAddress);
+        p += sprintf(p, "reason:exception;description:");
+        p = append_hex_string(p, text);
+        *p++ = ';';
+        *p = '\0';
+    }
+
     if (get_context_for_current(&c)) {
         p += sprintf(p, "08:");
         p = append_u32_le(p, c.Eip);
