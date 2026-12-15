@@ -86,6 +86,7 @@ struct dbg_context {
     int inserted_bp_count;
     int last_stop_was_breakpoint;
     int last_stop_was_single_step;
+    int suspended; /* stopped by an interrupt: every thread suspended, no debug event pending */
 
     /*
        cached_ctx_tid == 0 means the slot is empty. While the debuggee is

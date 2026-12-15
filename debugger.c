@@ -4,6 +4,8 @@
 #include "stdlib.h"
 
 int wait_for_interesting_stop();
+static int wait_for_stop(int interruptible);
+int rsp_poll_interrupt(void);
 void add_thread(DWORD tid, HANDLE hThread);
 void remove_thread(DWORD tid);
 DWORD exception_to_signal(DWORD code);
@@ -134,11 +136,59 @@ int launch_debuggee(const char* cmdline) {
 }
 
 int wait_for_interesting_stop() {
+    return wait_for_stop(0);
+}
+
+int wait_for_interesting_stop_or_interrupt(void) {
+    return wait_for_stop(1);
+}
+
+static void suspend_all_for_interrupt(void) {
+    int i;
+
+    for (i = 0; i < g_ctx.dbg.thread_count; ++i)
+        SuspendThread(g_ctx.dbg.threads[i].hThread);
+
+    g_ctx.dbg.suspended = 1;
+    g_ctx.dbg.last_signal = 2; /* SIGINT */
+    g_ctx.dbg.last_stop_was_breakpoint = 0;
+    g_ctx.dbg.last_stop_was_single_step = 0;
+    if (g_ctx.dbg.thread_count > 0)
+        g_ctx.dbg.current_tid = g_ctx.dbg.threads[0].tid;
+    invalidate_thread_caches();
+}
+
+void leave_suspended(void) {
+    int i;
+
+    if (!g_ctx.dbg.suspended)
+        return;
+
+    for (i = 0; i < g_ctx.dbg.thread_count; ++i)
+        ResumeThread(g_ctx.dbg.threads[i].hThread);
+
+    g_ctx.dbg.suspended = 0;
+    invalidate_thread_caches();
+}
+
+static int wait_for_stop(int interruptible) {
     DEBUG_EVENT ev;
     DWORD cont = 0;
 
     for (;;) {
-        if (!WaitForDebugEvent(&ev, INFINITE)) {
+        /* Interruptible: in 50 ms slices, looking for the interrupt between them. */
+        if (!WaitForDebugEvent(&ev, interruptible ? 50 : INFINITE)) {
+            if (interruptible) {
+                /* A timeout (ERROR_SEM_TIMEOUT on NT; 9x may say otherwise): no event yet. */
+                if (GetLastError() != ERROR_SEM_TIMEOUT)
+                    Sleep(50);
+                if (rsp_poll_interrupt()) {
+                    printf("[debugger]: interrupted: every thread suspended\n");
+                    suspend_all_for_interrupt();
+                    return 1;
+                }
+                continue;
+            }
             printf("WaitForDebugEvent failed: %lu\n", GetLastError());
             return 0;
         }
@@ -1077,6 +1127,7 @@ int step_once_for_frontend(char* reply, int replysz, DWORD status) {
     }
 
     set_single_step_flag();
+    leave_suspended(); /* stopped by an interrupt: the threads go again, the trap flag set first */
 
     if (!continue_pending_event(idx >= 0 ? DBG_CONTINUE : status)) {
         strcpy(reply, "E01");

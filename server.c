@@ -104,6 +104,42 @@ int start_server(const char* host, unsigned short port) {
     return 1;
 }
 
+/*
+   While the debuggee runs: has the client sent the interrupt byte (0x03)?
+   Never blocks. Acknowledgements before it are dropped; a packet ('$') is
+   left for recv_packet.
+*/
+int rsp_poll_interrupt(void) {
+    fd_set set;
+    struct timeval tv;
+    int r;
+
+    if (s_recv_pos >= s_recv_len) {
+        FD_ZERO(&set);
+        FD_SET(g_ctx.rsp.client, &set);
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        if (select(0, &set, NULL, NULL, &tv) <= 0)
+            return 0;
+        r = recv(g_ctx.rsp.client, s_recv_buf, sizeof(s_recv_buf), 0);
+        if (r <= 0)
+            return 0; /* gone: the next recv_packet finds out */
+        s_recv_len = r;
+        s_recv_pos = 0;
+    }
+
+    while (s_recv_pos < s_recv_len) {
+        if (s_recv_buf[s_recv_pos] == 0x03) {
+            s_recv_pos++;
+            return 1;
+        }
+        if (s_recv_buf[s_recv_pos] == '$')
+            return 0;
+        s_recv_pos++;
+    }
+    return 0;
+}
+
 int recv_char(void) {
     if (s_recv_pos >= s_recv_len) {
         int r = recv(g_ctx.rsp.client, s_recv_buf, sizeof(s_recv_buf), 0);

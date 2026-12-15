@@ -589,19 +589,28 @@ int do_continue_common(char* reply, int replysz, DWORD status) {
         return 1;
     }
 
-    r = step_over_breakpoint_for_continue(status);
+    if (g_ctx.dbg.suspended) {
+        /*
+           Stopped by an interrupt: no event to continue, and no breakpoint to
+           step off (a thread on one has not run it yet, so it should stop
+           there). The threads simply go again.
+        */
+        leave_suspended();
+    } else {
+        r = step_over_breakpoint_for_continue(status);
 
-    if (r == 0) {
-        strcpy(reply, "E01");
-        return 1;
+        if (r == 0) {
+            strcpy(reply, "E01");
+            return 1;
+        }
+
+        if (r == 2) {
+            make_stop_reply(reply, replysz);
+            return 1;
+        }
     }
 
-    if (r == 2) {
-        make_stop_reply(reply, replysz);
-        return 1;
-    }
-
-    if (!wait_for_interesting_stop()) {
+    if (!wait_for_interesting_stop_or_interrupt()) {
         strcpy(reply, "E02");
         return 1;
     }
@@ -768,7 +777,7 @@ void make_stop_reply(char* out, int outsz) {
        ("second-chance" for the second). Not for our breakpoints (swbreak)
        nor for single steps, which LLDB expects as traces.
     */
-    if (!g_ctx.dbg.last_stop_was_breakpoint && !g_ctx.dbg.last_stop_was_single_step &&
+    if (!g_ctx.dbg.suspended && !g_ctx.dbg.last_stop_was_breakpoint && !g_ctx.dbg.last_stop_was_single_step &&
         g_ctx.dbg.last_event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
         EXCEPTION_DEBUG_INFO* x = &g_ctx.dbg.last_event.u.Exception;
         char text[96];
