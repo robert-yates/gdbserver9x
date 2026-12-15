@@ -28,8 +28,12 @@ static int hw_in_use(void);
 static int apply_hw_to_thread(HANDLE h, int skip);
 static int hw_slot_hit(HANDLE h);
 HANDLE find_thread(DWORD tid);
+static int read_remote(DWORD addr, void* buf, DWORD size);
+static void remember_loaded_dll(const LOAD_DLL_DEBUG_INFO* d);
+static void forget_unloaded_dll(DWORD base);
+void add_or_update_module(DWORD base, DWORD size, const char* path);
 void set_single_step_flag(void);
-void clear_single_step_flag(void);
+void clear_single_step_flag_of(DWORD tid);
 void set_pc(DWORD addr);
 DWORD continue_status(int pass);
 
@@ -157,6 +161,8 @@ static void suspend_all_for_interrupt(void) {
 
     g_ctx.dbg.suspended = 1;
     g_ctx.dbg.last_hw_hit = 0;
+    g_ctx.dbg.last_library_event = 0;
+    g_ctx.dbg.last_thread_event = 0;
     g_ctx.dbg.last_signal = 2; /* SIGINT */
     g_ctx.dbg.last_stop_was_breakpoint = 0;
     g_ctx.dbg.last_stop_was_single_step = 0;
@@ -203,6 +209,8 @@ static int wait_for_stop(int interruptible) {
         g_ctx.dbg.last_event = ev;
         g_ctx.dbg.have_pending_event = 1;
         g_ctx.dbg.current_tid = ev.dwThreadId;
+        g_ctx.dbg.last_library_event = 0;
+        g_ctx.dbg.last_thread_event = 0;
 
         switch (ev.dwDebugEventCode) {
             case CREATE_PROCESS_DEBUG_EVENT: {
@@ -224,6 +232,15 @@ static int wait_for_stop(int interruptible) {
                 add_thread(ev.dwThreadId, ev.u.CreateThread.hThread);
                 if (hw_in_use())
                     apply_hw_to_thread(ev.u.CreateThread.hThread, -1); /* the debug registers in every thread */
+                if (g_ctx.rsp.thread_events) {
+                    /* QThreadEvents: a stop, "create", on the new thread */
+                    g_ctx.dbg.last_thread_event = 1;
+                    g_ctx.dbg.last_stop_was_breakpoint = 0;
+                    g_ctx.dbg.last_stop_was_single_step = 0;
+                    g_ctx.dbg.last_hw_hit = 0;
+                    g_ctx.dbg.last_signal = 5;
+                    return 1;
+                }
                 cont = DBG_CONTINUE;
                 break;
             }
@@ -231,21 +248,47 @@ static int wait_for_stop(int interruptible) {
             case EXIT_THREAD_DEBUG_EVENT: {
                 printf("[debugger]: EXIT_THREAD_DEBUG_EVENT pid=%lu tid=%lu\n", ev.dwProcessId, ev.dwThreadId);
                 remove_thread(ev.dwThreadId);
+                if (g_ctx.rsp.thread_events) {
+                    /* QThreadEvents: reported as "w", the thread's exit */
+                    g_ctx.dbg.last_thread_event = 2;
+                    g_ctx.dbg.exited_tid = ev.dwThreadId;
+                    g_ctx.dbg.thread_exit_code = ev.u.ExitThread.dwExitCode;
+                    return 1;
+                }
                 cont = DBG_CONTINUE;
                 break;
             }
 
             case LOAD_DLL_DEBUG_EVENT: {
                 printf("[debugger]: LOAD_DLL_DEBUG_EVENT pid=%lu tid=%lu\n", ev.dwProcessId, ev.dwThreadId);
+                remember_loaded_dll(&ev.u.LoadDll);
                 g_ctx.mod.modules_changed = 1;
                 CloseHandle(ev.u.LoadDll.hFile);
+                if (g_ctx.rsp.extensions) {
+                    /* With the extensions on: a stop, "library", before the DLL's code runs */
+                    g_ctx.dbg.last_library_event = 1;
+                    g_ctx.dbg.last_stop_was_breakpoint = 0;
+                    g_ctx.dbg.last_stop_was_single_step = 0;
+                    g_ctx.dbg.last_hw_hit = 0;
+                    g_ctx.dbg.last_signal = 5;
+                    return 1;
+                }
                 cont = DBG_CONTINUE;
                 break;
             }
 
             case UNLOAD_DLL_DEBUG_EVENT: {
                 printf("[debugger]: UNLOAD_DLL_DEBUG_EVENT pid=%lu tid=%lu\n", ev.dwProcessId, ev.dwThreadId);
+                forget_unloaded_dll((DWORD)ev.u.UnloadDll.lpBaseOfDll);
                 g_ctx.mod.modules_changed = 1;
+                if (g_ctx.rsp.extensions) {
+                    g_ctx.dbg.last_library_event = 1;
+                    g_ctx.dbg.last_stop_was_breakpoint = 0;
+                    g_ctx.dbg.last_stop_was_single_step = 0;
+                    g_ctx.dbg.last_hw_hit = 0;
+                    g_ctx.dbg.last_signal = 5;
+                    return 1;
+                }
                 cont = DBG_CONTINUE;
                 break;
             }
@@ -940,7 +983,7 @@ int step_off_hw_breakpoint(void) {
     if (!wait_for_interesting_stop())
         return 0;
 
-    clear_single_step_flag();
+    clear_single_step_flag_of(tid);
     apply_hw_to_thread(h, -1);
 
     if (g_ctx.dbg.last_event.dwDebugEventCode != EXCEPTION_DEBUG_EVENT ||
@@ -1217,17 +1260,32 @@ void set_single_step_flag(void) {
     }
 }
 
-void clear_single_step_flag(void) {
+/*
+   After a step: the trap flag off the thread that was stepped. Not the
+   thread of the event that ended the wait: that can be another thread's
+   (a breakpoint, a new thread, a DLL load), and the stepped thread would
+   keep its trap flag and stop on its own later, unasked.
+*/
+void clear_single_step_flag_of(DWORD tid) {
     CONTEXT c;
+    HANDLE h = find_thread(tid);
 
+    /* That thread's own step stopped it: the flag is already off. */
     if (g_ctx.dbg.last_event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT &&
-        g_ctx.dbg.last_event.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+        g_ctx.dbg.last_event.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP &&
+        g_ctx.dbg.last_event.dwThreadId == tid) {
         return;
     }
 
-    if (get_context_for_current(&c)) {
+    if (!h)
+        return; /* gone */
+
+    memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_CONTROL;
+    if (GetThreadContext(h, &c) && (c.EFlags & 0x100)) {
         c.EFlags &= ~0x100;
-        set_context_for_current(&c);
+        SetThreadContext(h, &c);
+        invalidate_thread_caches();
     }
 }
 
@@ -1241,6 +1299,7 @@ DWORD continue_status(int pass) {
 
 int step_over_breakpoint_for_continue(DWORD status) {
     int idx;
+    DWORD stepping_tid = g_ctx.dbg.current_tid;
 
     idx = find_bp_at_current_eip();
     if (idx < 0) {
@@ -1261,7 +1320,7 @@ int step_over_breakpoint_for_continue(DWORD status) {
     if (!wait_for_interesting_stop())
         return 0;
 
-    clear_single_step_flag();
+    clear_single_step_flag_of(stepping_tid);
 
     /*
        Expected stop: EXCEPTION_SINGLE_STEP.
@@ -1290,6 +1349,7 @@ int step_over_breakpoint_for_continue(DWORD status) {
 int step_once_for_frontend(char* reply, int replysz, DWORD status) {
     int idx;
     HANDLE stepping = find_thread(g_ctx.dbg.current_tid);
+    DWORD stepping_tid = g_ctx.dbg.current_tid;
     int hw_slot = -1;
 
     if (g_ctx.dbg.last_hw_hit && g_ctx.dbg.hw[g_ctx.dbg.last_hw_hit - 1].type == 0)
@@ -1325,7 +1385,7 @@ int step_once_for_frontend(char* reply, int replysz, DWORD status) {
         return 1;
     }
 
-    clear_single_step_flag();
+    clear_single_step_flag_of(stepping_tid);
 
     if (hw_slot >= 0)
         apply_hw_to_thread(stepping, -1);
@@ -1611,17 +1671,110 @@ int refresh_modules_from_peb(void) {
     return 1;
 }
 
+/*
+   A DLL from its load event: its base, its size from the PE header in
+   memory, and its path from lpImageName (a pointer to a pointer to the name,
+   Unicode or not; NULL for some, and then the path is left empty).
+*/
+static void remember_loaded_dll(const LOAD_DLL_DEBUG_INFO* d) {
+    DWORD base = (DWORD)d->lpBaseOfDll;
+    DWORD name = 0;
+    DWORD pe = 0;
+    DWORD size = 0;
+    char path[MAX_MODULE_PATH];
+    int i;
+    int slot = -1;
+
+    path[0] = '\0';
+    if (d->lpImageName && read_remote((DWORD)d->lpImageName, &name, sizeof(name)) && name) {
+        for (i = 0; i < MAX_MODULE_PATH - 1; ++i) {
+            WORD c = 0;
+            if (d->fUnicode) {
+                if (!read_remote(name + 2 * i, &c, 2))
+                    break;
+            } else {
+                BYTE b = 0;
+                if (!read_remote(name + i, &b, 1))
+                    break;
+                c = b;
+            }
+            if (c == 0)
+                break;
+            path[i] = (char)(c < 0x100 ? c : '?');
+            path[i + 1] = '\0';
+        }
+    }
+    if (read_remote(base + 0x3C, &pe, sizeof(pe)))
+        read_remote(base + pe + 0x50, &size, sizeof(size)); /* SizeOfImage */
+
+    /* Loaded again where one was unloaded: listed again. */
+    for (i = 0; i < g_ctx.mod.unloaded_count; ++i)
+        if (g_ctx.mod.unloaded[i] == base)
+            g_ctx.mod.unloaded[i--] = g_ctx.mod.unloaded[--g_ctx.mod.unloaded_count];
+
+    for (i = 0; i < g_ctx.mod.evmod_count; ++i)
+        if (g_ctx.mod.evmods[i].base == base)
+            slot = i;
+    if (slot < 0) {
+        if (g_ctx.mod.evmod_count >= MAX_EVENT_MODULES)
+            return;
+        slot = g_ctx.mod.evmod_count++;
+    }
+    g_ctx.mod.evmods[slot].base = base;
+    g_ctx.mod.evmods[slot].size = size;
+    strncpy(g_ctx.mod.evmods[slot].path, path, MAX_MODULE_PATH - 1);
+    g_ctx.mod.evmods[slot].path[MAX_MODULE_PATH - 1] = '\0';
+}
+
+static void forget_unloaded_dll(DWORD base) {
+    int i;
+
+    for (i = 0; i < g_ctx.mod.evmod_count; ++i) {
+        if (g_ctx.mod.evmods[i].base == base) {
+            g_ctx.mod.evmods[i] = g_ctx.mod.evmods[--g_ctx.mod.evmod_count];
+            break;
+        }
+    }
+
+    /* Left out of the list from now on, until something loads there again. */
+    for (i = 0; i < g_ctx.mod.unloaded_count; ++i)
+        if (g_ctx.mod.unloaded[i] == base)
+            return;
+    if (g_ctx.mod.unloaded_count < MAX_EVENT_MODULES)
+        g_ctx.mod.unloaded[g_ctx.mod.unloaded_count++] = base;
+}
+
 int refresh_modules(void) {
     static int is_nt = -1;
+    int r;
+    int i, j, known;
 
     if (is_nt < 0) {
         is_nt = (GetVersion() & 0x80000000UL) == 0;
     }
 
-    if (is_nt)
-        return refresh_modules_from_peb();
+    r = is_nt ? refresh_modules_from_peb() : refresh_modules_from_toolhelp();
 
-    return refresh_modules_from_toolhelp();
+    /* Windows 9x's Toolhelp still lists a DLL at its unload event: left out. */
+    for (j = 0; j < g_ctx.mod.mod_count; ++j) {
+        for (i = 0; i < g_ctx.mod.unloaded_count; ++i) {
+            if (g_ctx.mod.mods[j].base == g_ctx.mod.unloaded[i]) {
+                g_ctx.mod.mods[j--] = g_ctx.mod.mods[--g_ctx.mod.mod_count];
+                break;
+            }
+        }
+    }
+
+    /* The DLLs the load events reported that the list does not have yet. */
+    for (i = 0; i < g_ctx.mod.evmod_count; ++i) {
+        known = 0;
+        for (j = 0; j < g_ctx.mod.mod_count; ++j)
+            if (g_ctx.mod.mods[j].base == g_ctx.mod.evmods[i].base)
+                known = 1;
+        if (!known && g_ctx.mod.evmods[i].path[0])
+            add_or_update_module(g_ctx.mod.evmods[i].base, g_ctx.mod.evmods[i].size, g_ctx.mod.evmods[i].path);
+    }
+    return r;
 }
 
 int handle_qxfer_exec_file(const char* pkt, char* reply, int replysz) {

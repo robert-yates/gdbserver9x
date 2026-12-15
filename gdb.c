@@ -234,6 +234,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
                       "qXfer:libraries:read+;"
                       "qXfer:gdbserver9x-regions:read+;" /* the memory map in one transfer */
                       "swbreak+;"
+                      "QThreadEvents+;"
                       "hwbreak+;" /* Z1, Z2, Z4: DR0-DR3 */
                       "QGdbServer9x.Extensions+");
         RETURN_HANDLE_PACKET(PACKET_HANDLED);
@@ -251,6 +252,11 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
         } else {
             strcpy(reply, "E22");
         }
+        RETURN_HANDLE_PACKET(1);
+    }
+    if (strncmp(pkt, "QThreadEvents:", 14) == 0) {
+        g_ctx.rsp.thread_events = pkt[14] == '1';
+        strcpy(reply, "OK");
         RETURN_HANDLE_PACKET(1);
     }
     if (strcmp(pkt, "QListThreadsInStopReply") == 0) {
@@ -821,7 +827,18 @@ void make_stop_reply(char* out, int outsz) {
         return;
     }
 
+    if (g_ctx.dbg.last_thread_event == 2) {
+        /* QThreadEvents: a thread's exit */
+        sprintf(out, "w%02lx;%lx", g_ctx.dbg.thread_exit_code & 0xff, g_ctx.dbg.exited_tid);
+        return;
+    }
+
     p += sprintf(p, "T%02lxthread:%lx;", g_ctx.dbg.last_signal & 0xff, g_ctx.dbg.current_tid);
+
+    if (g_ctx.dbg.last_thread_event == 1)
+        p += sprintf(p, "create:;"); /* QThreadEvents: a new thread */
+    else if (g_ctx.dbg.last_library_event)
+        p += sprintf(p, "library:;"); /* a DLL loaded or unloaded: the client reads the list again */
 
     if (g_ctx.dbg.last_hw_hit) {
         /* The protocol's own reasons for a debug register's hit. */

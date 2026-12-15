@@ -49,6 +49,13 @@ struct hw_slot {
 #define MAX_MODULE_PATH 260
 #define MAX_MODULE_SECTIONS 32
 #define MAPS_BUF_SIZE 16384
+#define MAX_EVENT_MODULES 64
+
+struct event_module {
+    DWORD base;
+    DWORD size;
+    char path[MAX_MODULE_PATH];
+};
 #define FAKE_MAPS_FD 3
 struct modules {
     DWORD base;
@@ -79,6 +86,7 @@ struct rsp_context {
     int thread_suffix_supported;
     int list_threads_in_stop_reply;
     int extensions;
+    int thread_events; /* QThreadEvents:1: stop at thread starts (create) and report exits (w) */
 };
 
 struct dbg_context {
@@ -99,6 +107,10 @@ struct dbg_context {
     int suspended; /* stopped by an interrupt: every thread suspended, no debug event pending */
     struct hw_slot hw[HW_SLOTS];
     int last_hw_hit; /* the slot + 1 that stopped the last stop; 0 for none */
+    int last_library_event; /* the stop is a DLL load or unload (library:, with the extensions on) */
+    int last_thread_event;  /* the stop is a thread start (1, create:) or exit (2, w) */
+    DWORD exited_tid;
+    DWORD thread_exit_code;
 
     /*
        cached_ctx_tid == 0 means the slot is empty. While the debuggee is
@@ -130,6 +142,10 @@ struct module_context {
     int libraries_xml_len;
     char regions[REGIONS_SIZE]; /* qXfer:gdbserver9x-regions:read, built at offset 0 */
     int regions_len;
+    struct event_module evmods[MAX_EVENT_MODULES];
+    int evmod_count;
+    DWORD unloaded[MAX_EVENT_MODULES];
+    int unloaded_count;
     DWORD main_module_base;
     int modules_changed;
 };
