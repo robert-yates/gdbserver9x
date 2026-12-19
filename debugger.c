@@ -37,6 +37,34 @@ void clear_single_step_flag_of(DWORD tid);
 void set_pc(DWORD addr);
 DWORD continue_status(int pass);
 
+struct held_threads {
+    HANDLE h[MAX_THREADS];
+    int count;
+};
+
+static struct held_threads* s_holding = NULL;
+
+static void hold_other_threads(DWORD tid, struct held_threads* held) {
+    int i;
+
+    s_holding = held;
+    held->count = 0;
+    for (i = 0; i < g_ctx.dbg.thread_count; ++i) {
+        HANDLE h = g_ctx.dbg.threads[i].hThread;
+        if (g_ctx.dbg.threads[i].tid != tid && h && SuspendThread(h) != (DWORD)-1)
+            held->h[held->count++] = h;
+    }
+}
+
+static void release_held_threads(struct held_threads* held) {
+    int i;
+
+    for (i = 0; i < held->count; ++i)
+        ResumeThread(held->h[i]);
+    held->count = 0;
+    s_holding = NULL;
+}
+
 void cleanup_debuggee(int terminate) {
     int i;
 
@@ -230,6 +258,8 @@ static int wait_for_stop(int interruptible) {
             case CREATE_THREAD_DEBUG_EVENT: {
                 printf("[debugger]: CREATE_THREAD_DEBUG_EVENT pid=%lu tid=%lu\n", ev.dwProcessId, ev.dwThreadId);
                 add_thread(ev.dwThreadId, ev.u.CreateThread.hThread);
+                if (s_holding && s_holding->count < MAX_THREADS && SuspendThread(ev.u.CreateThread.hThread) != (DWORD)-1)
+                    s_holding->h[s_holding->count++] = ev.u.CreateThread.hThread; /* held with the others */
                 if (hw_in_use())
                     apply_hw_to_thread(ev.u.CreateThread.hThread, -1); /* the debug registers in every thread */
                 if (g_ctx.rsp.thread_events) {
@@ -971,16 +1001,23 @@ int step_off_hw_breakpoint(void) {
     int slot = g_ctx.dbg.last_hw_hit - 1;
     HANDLE h = find_thread(g_ctx.dbg.current_tid);
     DWORD tid = g_ctx.dbg.current_tid;
+    struct held_threads held;
+    int ok;
 
     if (slot < 0 || !g_ctx.dbg.hw[slot].used || g_ctx.dbg.hw[slot].type != 0 || !h)
         return 1;
 
     apply_hw_to_thread(h, slot);
     set_single_step_flag();
+    hold_other_threads(tid, &held);
 
-    if (!continue_pending_event(DBG_CONTINUE))
+    if (!continue_pending_event(DBG_CONTINUE)) {
+        release_held_threads(&held);
         return 0;
-    if (!wait_for_interesting_stop())
+    }
+    ok = wait_for_interesting_stop();
+    release_held_threads(&held);
+    if (!ok)
         return 0;
 
     clear_single_step_flag_of(tid);
@@ -1299,7 +1336,9 @@ DWORD continue_status(int pass) {
 
 int step_over_breakpoint_for_continue(DWORD status) {
     int idx;
+    int ok;
     DWORD stepping_tid = g_ctx.dbg.current_tid;
+    struct held_threads held;
 
     idx = find_bp_at_current_eip();
     if (idx < 0) {
@@ -1313,11 +1352,16 @@ int step_over_breakpoint_for_continue(DWORD status) {
         return 0;
 
     set_single_step_flag();
+    hold_other_threads(stepping_tid, &held);
 
-    if (!continue_pending_event(DBG_CONTINUE))
+    if (!continue_pending_event(DBG_CONTINUE)) {
+        release_held_threads(&held);
         return 0;
+    }
 
-    if (!wait_for_interesting_stop())
+    ok = wait_for_interesting_stop();
+    release_held_threads(&held);
+    if (!ok)
         return 0;
 
     clear_single_step_flag_of(stepping_tid);
@@ -1351,6 +1395,8 @@ int step_once_for_frontend(char* reply, int replysz, DWORD status) {
     HANDLE stepping = find_thread(g_ctx.dbg.current_tid);
     DWORD stepping_tid = g_ctx.dbg.current_tid;
     int hw_slot = -1;
+    struct held_threads held;
+    int ok;
 
     if (g_ctx.dbg.last_hw_hit && g_ctx.dbg.hw[g_ctx.dbg.last_hw_hit - 1].type == 0)
         hw_slot = g_ctx.dbg.last_hw_hit - 1;
@@ -1373,14 +1419,20 @@ int step_once_for_frontend(char* reply, int replysz, DWORD status) {
         apply_hw_to_thread(find_thread(g_ctx.dbg.current_tid), hw_slot); /* off the execute hit it stands on */
 
     set_single_step_flag();
+    held.count = 0;
+    if (idx >= 0 || hw_slot >= 0)
+        hold_other_threads(stepping_tid, &held); /* off a breakpoint: the others wait (before an interrupt's resume) */
     leave_suspended(); /* stopped by an interrupt: the threads go again, the trap flag set first */
 
     if (!continue_pending_event(idx >= 0 ? DBG_CONTINUE : status)) {
+        release_held_threads(&held);
         strcpy(reply, "E01");
         return 1;
     }
 
-    if (!wait_for_interesting_stop()) {
+    ok = wait_for_interesting_stop();
+    release_held_threads(&held);
+    if (!ok) {
         strcpy(reply, "E02");
         return 1;
     }
