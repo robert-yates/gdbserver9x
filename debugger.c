@@ -1879,6 +1879,8 @@ int refresh_modules(void) {
     return r;
 }
 
+const char* find_module_path_for_addr(DWORD addr);
+
 int handle_qxfer_exec_file(const char* pkt, char* reply, int replysz) {
     const char* prefix = "qXfer:exec-file:read:";
     const char* p;
@@ -1889,6 +1891,7 @@ int handle_qxfer_exec_file(const char* pkt, char* reply, int replysz) {
     unsigned long length;
     unsigned long n;
     unsigned long path_len;
+    const char* path;
 
     if (strncmp(pkt, prefix, strlen(prefix)) != 0) {
         reply[0] = '\0';
@@ -1950,7 +1953,20 @@ int handle_qxfer_exec_file(const char* pkt, char* reply, int replysz) {
 
     length = strtoul(endptr + 1, NULL, 16);
 
-    path_len = (unsigned long)strlen(g_ctx.mod.exec_file);
+    /*
+        The main module's path as the module list has it, the same file the
+        library list names: exec_file is only the command line's first word
+        made full, which lacks ".exe" when it was typed without, and is in the
+        wrong folder when the program was found on the PATH.
+    */
+    path = g_ctx.mod.exec_file;
+    if (g_ctx.mod.main_module_base) {
+        const char* real = find_module_path_for_addr(g_ctx.mod.main_module_base);
+        if (real && real[0])
+            path = real;
+    }
+
+    path_len = (unsigned long)strlen(path);
 
     if (offset >= path_len) {
         strcpy(reply, "l");
@@ -1966,7 +1982,7 @@ int handle_qxfer_exec_file(const char* pkt, char* reply, int replysz) {
         n = replysz - 2;
 
     reply[0] = ((offset + n) >= path_len) ? 'l' : 'm';
-    memcpy(reply + 1, g_ctx.mod.exec_file + offset, n);
+    memcpy(reply + 1, path + offset, n);
     reply[1 + n] = '\0';
 
     return 1;
@@ -1987,16 +2003,19 @@ void build_libraries_xml(void) {
         if (p >= end - 512)
             break;
 
-        make_lldb_module_path(g_ctx.mod.mods[i].path, module_path, sizeof(module_path));
+        /*
+           The Windows path as it is, as qXfer:exec-file gives the main module's:
+           IDA lists the program once only when the two names match (on 9x it
+           cannot find the program's base itself, having no PEB).
+        */
+        strncpy(module_path, g_ctx.mod.mods[i].path, sizeof(module_path) - 1);
+        module_path[sizeof(module_path) - 1] = '\0';
 
         p += sprintf(p, "<library name=\"");
         xml_escape_append(&p, end, module_path);
         p += sprintf(p, "\">");
 
-        /*
-           Important:
-           Emit the PE header VA first, then each real PE section VA.
-        */
+        /* Each section's VA, in PE order, as GDB and IDA read the list. */
         for (j = 0; j < g_ctx.mod.mods[i].section_count; ++j) {
             if (p >= end - 64)
                 break;
@@ -2175,19 +2194,19 @@ void populate_module_sections_from_pe(struct modules* m) {
     DWORD i;
     LONG sec_off;
 
-    m->section_count = 0;
-
     /*
-       Synthetic PE/COFF header section.
-       This is the important one for Binary Ninja's LLDB adapter.
+       The library list gives each module's sections in PE order, as GDB and IDA
+       read it: the first address is the first section's (.text, usually), never
+       the module base. A header entry first made them see every module rebased
+       by -0x1000 (LLDB wanted it, but LLDB is not a supported client).
     */
-    m->section_va[m->section_count++] = m->base;
+    m->section_count = 0;
 
     h = CreateFileA(m->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 
     if (h == INVALID_HANDLE_VALUE) {
         printf("[modules]: failed to open module file %s (%lu)\n", m->path, GetLastError());
-        return;
+        goto guess;
     }
 
     if (!ReadFile(h, &dos, sizeof(dos), &got, NULL) || got != sizeof(dos))
@@ -2223,4 +2242,9 @@ void populate_module_sections_from_pe(struct modules* m) {
 
 done:
     CloseHandle(h);
+
+guess:
+    /* No section read: .text at base + 0x1000, as GDB's own Windows code assumes. */
+    if (m->section_count == 0)
+        m->section_va[m->section_count++] = m->base + 0x1000;
 }
