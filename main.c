@@ -123,7 +123,7 @@ int core(int argc, char** argv) {
         if (g_ctx.rsp.reply_len >= 0)
             send_packet_len(g_ctx.rsp.reply, g_ctx.rsp.reply_len);
         else
-        send_packet(g_ctx.rsp.reply);
+            send_packet(g_ctx.rsp.reply);
     }
 
     fprintf(stdout, "GDB Server exiting.\n");
@@ -138,7 +138,7 @@ done:
 
 int main(int argc, char** argv) {
 
-    fprintf(stdout, "gdbserver9x - version 1.3.20062026\n");
+    fprintf(stdout, "gdbserver9x - version 2.0.19122026\n");
 
     do_logging = (getenv("GDBLOG") != NULL);
     do_restart = (getenv("GDBRESTART") != NULL);
