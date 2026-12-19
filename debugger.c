@@ -510,6 +510,27 @@ HANDLE find_thread(DWORD tid) {
     return NULL;
 }
 
+/*
+   Thread ids as clients see them. Windows 9x's are scrambled pointers
+   (0xFFFxxxxx) that IDA clamps to 0x7fffffff and Binary Ninja reads as 0, so
+   the top bit is cleared on the way out. It is the same in every thread of a
+   9x process (one pointer range, one scrambling value), so nothing is lost;
+   NT's ids are below 0x80000000 and pass unchanged. Every id that goes out
+   goes through client_tid, every id that comes in through server_tid.
+*/
+DWORD client_tid(DWORD tid) {
+    return tid & 0x7FFFFFFF;
+}
+
+DWORD server_tid(DWORD id) {
+    int i;
+    for (i = 0; i < g_ctx.dbg.thread_count; ++i) {
+        if (client_tid(g_ctx.dbg.threads[i].tid) == id)
+            return g_ctx.dbg.threads[i].tid;
+    }
+    return id; /* not a thread of ours: as it came, for the caller to refuse */
+}
+
 static void invalidate_thread_caches(void) {
     g_ctx.dbg.cached_ctx_tid = 0;
     g_ctx.dbg.cached_g_reply_valid = 0;

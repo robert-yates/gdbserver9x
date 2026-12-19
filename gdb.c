@@ -66,14 +66,14 @@ int parse_thread_id_token(const char* in, const char** end_out, DWORD* tid_out) 
 
     tid_dec = strtoul(p, &end_dec, 10);
 
-    if (find_thread(tid_hex)) {
-        *tid_out = tid_hex;
+    if (find_thread(server_tid(tid_hex))) {
+        *tid_out = server_tid(tid_hex);
         *end_out = end_hex;
         return 1;
     }
 
-    if (end_dec == end_hex && tid_dec != 0 && find_thread(tid_dec)) {
-        *tid_out = tid_dec;
+    if (end_dec == end_hex && tid_dec != 0 && find_thread(server_tid(tid_dec))) {
+        *tid_out = server_tid(tid_dec);
         *end_out = end_hex;
         return 1;
     }
@@ -500,7 +500,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
         for (i = 0; i < g_ctx.dbg.thread_count; ++i) {
             if (i)
                 *p++ = ',';
-            p += sprintf(p, "%lx", g_ctx.dbg.threads[i].tid);
+            p += sprintf(p, "%lx", client_tid(g_ctx.dbg.threads[i].tid));
         }
         RETURN_HANDLE_PACKET(PACKET_HANDLED);
     }
@@ -523,7 +523,8 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
                          "\"tid\":%lu,"
                          "\"name\":\"Thread %lx\""
                          "}",
-                         (unsigned long)g_ctx.dbg.threads[i].tid, (unsigned long)g_ctx.dbg.threads[i].tid);
+                         (unsigned long)client_tid(g_ctx.dbg.threads[i].tid),
+                         (unsigned long)client_tid(g_ctx.dbg.threads[i].tid));
         }
 
         p += sprintf(p, "]");
@@ -537,7 +538,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
             RETURN_HANDLE_PACKET(1);
         }
 
-        tid = strtoul(pkt + 2, NULL, 16);
+        tid = server_tid(strtoul(pkt + 2, NULL, 16));
 
         if (find_thread(tid)) {
             printf("Switching to thread %lu\n", tid);
@@ -555,7 +556,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
         if (tid == 0 && g_ctx.dbg.thread_count > 0)
             tid = g_ctx.dbg.threads[0].tid;
 
-        sprintf(reply, "QC%lx", tid);
+        sprintf(reply, "QC%lx", client_tid(tid));
         RETURN_HANDLE_PACKET(1);
     }
     // ---------------------------------------------------------------------------------
@@ -681,7 +682,7 @@ int handle_qGetTIBAddr(const char* pkt, char* reply, int replysz) {
     if (strncmp(pkt, "qGetTIBAddr:", 12) != 0)
         return 0;
 
-    tid = strtoul(pkt + 12, NULL, 16);
+    tid = server_tid(strtoul(pkt + 12, NULL, 16));
 
     if (!get_tib_address(tid, &tib)) {
         strcpy(reply, "E01");
@@ -829,11 +830,11 @@ void make_stop_reply(char* out, int outsz) {
 
     if (g_ctx.dbg.last_thread_event == 2) {
         /* QThreadEvents: a thread's exit */
-        sprintf(out, "w%02lx;%lx", g_ctx.dbg.thread_exit_code & 0xff, g_ctx.dbg.exited_tid);
+        sprintf(out, "w%02lx;%lx", g_ctx.dbg.thread_exit_code & 0xff, client_tid(g_ctx.dbg.exited_tid));
         return;
     }
 
-    p += sprintf(p, "T%02lxthread:%lx;", g_ctx.dbg.last_signal & 0xff, g_ctx.dbg.current_tid);
+    p += sprintf(p, "T%02lxthread:%lx;", g_ctx.dbg.last_signal & 0xff, client_tid(g_ctx.dbg.current_tid));
 
     if (g_ctx.dbg.last_thread_event == 1)
         p += sprintf(p, "create:;"); /* QThreadEvents: a new thread */
