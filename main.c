@@ -105,11 +105,15 @@ int core(int argc, char** argv) {
         }
 
         g_ctx.rsp.reply_len = -1;
+        /* The program's debug strings go out as O packets only while it runs for a resume. */
+        g_ctx.rsp.resuming = strchr("cCsS", g_ctx.rsp.pkt[0]) != NULL && g_ctx.rsp.pkt[0] != '\0' ||
+                             strncmp(g_ctx.rsp.pkt, "vCont;", 6) == 0;
         if (handle_packet(g_ctx.rsp.pkt, g_ctx.rsp.reply, sizeof(g_ctx.rsp.reply)) == PACKET_NOT_HANDLED) {
             fprintf(stderr, "Couldnt handle packet: strict aborting: %s\n", g_ctx.rsp.pkt);
             break;
         }
 
+        g_ctx.rsp.resuming = 0;
         printf("RSP: %s\n", g_ctx.rsp.reply);
 
         if (g_ctx.rsp.pkt[0] == 'k')

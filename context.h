@@ -87,6 +87,7 @@ struct rsp_context {
     int list_threads_in_stop_reply;
     int extensions;
     int thread_events; /* QThreadEvents:1: stop at thread starts (create) and report exits (w) */
+    int resuming;      /* a continue or step is in flight: console output (O packets) may be sent */
 };
 
 struct dbg_context {

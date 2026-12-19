@@ -31,6 +31,8 @@ HANDLE find_thread(DWORD tid);
 static int read_remote(DWORD addr, void* buf, DWORD size);
 static void remember_loaded_dll(const LOAD_DLL_DEBUG_INFO* d);
 static void forget_unloaded_dll(DWORD base);
+static void send_debug_string(const OUTPUT_DEBUG_STRING_INFO* d);
+int send_packet_len(const char* payload, int len);
 void add_or_update_module(DWORD base, DWORD size, const char* path);
 void set_single_step_flag(void);
 void clear_single_step_flag_of(DWORD tid);
@@ -324,6 +326,8 @@ static int wait_for_stop(int interruptible) {
             }
             case OUTPUT_DEBUG_STRING_EVENT: {
                 printf("[debugger]: OUTPUT_DEBUG_STRING_EVENT pid=%lu tid=%lu\n", ev.dwProcessId, ev.dwThreadId);
+                if (g_ctx.rsp.resuming)
+                    send_debug_string(&ev.u.DebugString); /* the protocol's console output, before the stop reply */
                 cont = DBG_CONTINUE;
                 break;
             }
@@ -1776,6 +1780,52 @@ static void remember_loaded_dll(const LOAD_DLL_DEBUG_INFO* d) {
     g_ctx.mod.evmods[slot].size = size;
     strncpy(g_ctx.mod.evmods[slot].path, path, MAX_MODULE_PATH - 1);
     g_ctx.mod.evmods[slot].path[MAX_MODULE_PATH - 1] = '\0';
+}
+
+/*
+   OutputDebugString's text, as the protocol's console output: an "O<hex>"
+   packet, sent while the client waits for a stop reply. Up to 1024
+   characters; Unicode ones above 0xFF become '?'.
+*/
+static void send_debug_string(const OUTPUT_DEBUG_STRING_INFO* d) {
+    unsigned char raw[2048];
+    char text[1024];
+    char packet[1 + 2 * sizeof(text) + 1];
+    char* p;
+    DWORD addr = (DWORD)d->lpDebugStringData;
+    int width = d->fUnicode ? 2 : 1;
+    int len = d->nDebugStringLength;
+    int n = 0;
+    int i;
+
+    if (len > (int)sizeof(text))
+        len = (int)sizeof(text);
+    if (len <= 0 || !addr)
+        return;
+
+    /* In one read; a byte at a time if the string ends at an unreadable page. */
+    if (!read_remote(addr, raw, (DWORD)(len * width))) {
+        for (i = 0; i < len * width; ++i)
+            if (!read_remote(addr + i, &raw[i], 1))
+                break;
+        len = i / width;
+    }
+
+    for (i = 0; i < len; ++i) {
+        unsigned int c = width == 2 ? (unsigned int)(raw[2 * i] | raw[2 * i + 1] << 8) : raw[i];
+        if (c == 0)
+            break;
+        text[n++] = (char)(c < 0x100 ? c : '?');
+    }
+    if (n == 0)
+        return;
+
+    packet[0] = 'O';
+    p = packet + 1;
+    for (i = 0; i < n; ++i)
+        p = append_hex_byte(p, (unsigned char)text[i]);
+    *p = '\0';
+    send_packet_len(packet, (int)(p - packet));
 }
 
 static void forget_unloaded_dll(DWORD base) {
