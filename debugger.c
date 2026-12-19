@@ -1039,7 +1039,7 @@ void read_memory_packet(const char* pkt, char* out, int outsz) {
     DWORD addr;
     DWORD len;
     const char* comma;
-    BYTE buf[1024];
+    BYTE buf[MAX_MEMORY_XFER];
     SIZE_T got = 0;
     DWORD i;
     char* p = out;
@@ -1075,7 +1075,7 @@ void write_memory_packet(const char* pkt, char* out, int outsz) {
     const char* comma;
     const char* colon;
     const char* hex;
-    BYTE buf[1024];
+    BYTE buf[MAX_MEMORY_XFER];
     SIZE_T written = 0;
     DWORD i;
 

@@ -225,7 +225,7 @@ int handle_packet(const char* pkt_in, char* reply, int replysz) {
 
     // ---------------------------------------------------------------------------------
     if (strncmp(pkt, "qSupported", 10) == 0) {
-        strcpy(reply, "PacketSize=1f00;"
+        strcpy(reply, "PacketSize=3f00;"
                       "QStartNoAckMode+;"
                       "QThreadSuffixSupported+;"
                       "QListThreadsInStopReply+;"

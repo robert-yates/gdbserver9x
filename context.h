@@ -21,7 +21,8 @@ int gdb_log_printf(const char* fmt, ...);
 #define PACKET_NOT_HANDLED 0
 #define PACKET_HANDLED 1
 
-#define MAX_PACKET 8192
+#define MAX_PACKET 16384
+#define MAX_MEMORY_XFER 4096
 #define MAX_THREADS 64
 
 struct thread {
